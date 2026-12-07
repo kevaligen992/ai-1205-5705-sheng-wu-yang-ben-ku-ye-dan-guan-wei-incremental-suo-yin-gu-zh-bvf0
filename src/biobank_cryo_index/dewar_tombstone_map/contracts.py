@@ -84,6 +84,50 @@ class WindowOverlapConflict:
 
 
 @dataclass(frozen=True)
+class IsolationRule:
+    """Durable abort isolation rule kept active across commits and service restarts.
+
+    A rule pins a dewar/rack/box that a thermal-abort receipt removed from selection.
+    Unlike generation-bound excursion events, these rules outlive the generation that
+    triggered them and are re-applied to every later index view.
+    """
+
+    rule_id: str
+    source_receipt_id: str
+    target_kind: str  # "DEWAR" | "RACK" | "BOX"
+    target_id: str
+    reason: str = ""
+    excursion_id: str = ""
+    view_epoch: int = 0
+    created_at_utc: str = ""
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "IsolationRule":
+        return cls(
+            rule_id=str(raw["rule_id"]),
+            source_receipt_id=str(raw["source_receipt_id"]),
+            target_kind=str(raw["target_kind"]).upper(),
+            target_id=str(raw["target_id"]),
+            reason=str(raw.get("reason", "")),
+            excursion_id=str(raw.get("excursion_id", "")),
+            view_epoch=int(raw.get("view_epoch", 0)),
+            created_at_utc=str(raw.get("created_at_utc", "")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id,
+            "source_receipt_id": self.source_receipt_id,
+            "target_kind": self.target_kind,
+            "target_id": self.target_id,
+            "reason": self.reason,
+            "excursion_id": self.excursion_id,
+            "view_epoch": self.view_epoch,
+            "created_at_utc": self.created_at_utc,
+        }
+
+
+@dataclass(frozen=True)
 class TombstoneMask:
     """Compiled generation-bound mask of unavailable dewars, racks, and cryoboxes."""
 
@@ -96,6 +140,9 @@ class TombstoneMask:
     active_window_ids: tuple[str, ...]
     overlap_conflicts: tuple[WindowOverlapConflict, ...]
     excursion_reasons: dict[str, str] = field(default_factory=dict)
+    abort_receipt_id: str = ""
+    abort_view_epoch: int = 0
+    active_isolation_rule_ids: tuple[str, ...] = ()
 
     def is_box_masked(self, box_id: str, dewar_id: str, rack_id: str) -> bool:
         return (
@@ -125,4 +172,7 @@ class TombstoneMask:
                 for c in self.overlap_conflicts
             ],
             "excursion_reasons": self.excursion_reasons,
+            "abort_receipt_id": self.abort_receipt_id,
+            "abort_view_epoch": self.abort_view_epoch,
+            "active_isolation_rule_ids": list(self.active_isolation_rule_ids),
         }

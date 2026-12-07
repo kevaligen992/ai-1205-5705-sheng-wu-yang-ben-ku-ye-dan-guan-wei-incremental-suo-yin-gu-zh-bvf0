@@ -46,3 +46,19 @@
 | `STALE_GENERATION_CONFLICT` | `cryo_gen_committer` | 提交携带的 `expected_generation` 落后于当前世代 |
 | `STALE_GENERATION_CACHE` | `biosafety_dual_index` | 查询携带过期世代号或过期 `config_hash` |
 | `STALE_ROLLBACK_REJECTED` | `thermal_abort_reverter` | 回滚期望世代与当前活跃世代不一致 |
+| `NO_CLEAN_ANCESTOR_GENERATION` | `thermal_abort_reverter` | 回滚目标世代缺失或等于当前活跃世代 |
+| `TARGET_GENERATION_REVERTED` | `thermal_abort_reverter` | 回退目标世代已被失温撤位（生命周期为 `REVERTED` 或曾作为撤位来源），拒绝切换并保留当前选位结果 |
+| `ROLLBACK_COMPLETED` | `thermal_abort_reverter` | 撤位回滚完成，回执含撤位清单、生效旧世代号与对账报告 |
+
+## 5. 失温撤位回执与对账契约（thermal abort receipt）
+
+撤位入口 `ThermalAbortReverterService.revert_on_abort`（HTTP `POST /api/v1/biobank/revert`、CLI `revert`）满足以下不变量：
+
+1. **清单与生效世代可对账**：回执 `RollbackOrder` 的 `removal_box_ids`（兼容字段 `evacuated_box_ids`）按**回退后生效的旧世代快照**级联编译（罐越限→该罐在旧版中的全部盒；架越限→该架全部盒），`effective_generation_id` 沿用被回退的旧世代号（与 `to_generation_id` 相等）。回执内嵌 `reconciliation` 报告，并可经 `ThermalAbortReverterService.reconcile_order` / `POST /api/v1/biobank/reconcile` 复核：指针世代对齐、清单全部被 `TombstoneMask` 覆盖、真实选位检索结果中无泄漏盒。
+2. **旧世代号的两份选位结果**：回退复用旧号，同一 `generation_id` 可对应“原发布视图”与“撤位隔离视图”两份选位结果。每次成功撤位分配按生效世代单调递增的 `view_epoch`，回执以 `(receipt_id, effective_generation_id, view_epoch)` 标识视图；`MatchOutcome` 回传 `abort_receipt_id`/`abort_view_epoch`，匹配器缓存键绑定墓碑掩码指纹，杜绝同号旧视图串结果。
+3. **健康盒/故障盒并存的隔离裁决**：系统在旧版状态上统一编译级联掩码——故障罐/架下的盒进入撤位清单并被过滤，同版健康罐盒（如 `DEWAR-LN2-01`）保持可检索；裁决模式记录于回执 `metadata.isolation_decision=CASCADE_DEWAR_RACK_TO_EFFECTIVE_VIEW` 与 `retained_healthy_box_ids`。
+4. **隔离持久化**：成功回执与 `cryo_isolation_rules`  durable 规则写入共享 SQLite；`DewarTombstoneService` 通过 `isolation_provider` 在每次发版/回滚传播时合并活动规则。服务中断恢复时 `BiobankCryoPipeline.recover_active_view` 以当前活跃快照重建双模索引与掩码；健康罐后续发新版（即使请求不重带越限事件）后，故障罐仍不进入选位。
+5. **回执丢失重试幂等**：`RollbackRequest.idempotency_key`（HTTP 体 `idempotency_key`/`request_id`；缺省时由整请求规范指纹派生）唯一标识撤位操作。重试命中已完成回执时原样返回（`idempotent_replay=true`，`replay_count` 递增），不移动指针、不追加账本；账本自身的 `idempotency_key` 去重构成第二道防线。
+6. **拒绝回退到已撤位世代**：目标世代状态为 `REVERTED` 或存在以其为 `from_generation_id` 的完成回执时，返回 `TARGET_GENERATION_REVERTED`（HTTP 409），不执行指针切换、不传播、不记账，当前选位索引与结果保持不变。
+
+辅助接口：`GET /api/v1/biobank/abort-receipts`（回执与活动隔离规则清单）、`GET /api/v1/biobank/abort-receipts/{receipt_id}`（原回执文档）、CLI `abort-receipts`。

@@ -88,6 +88,8 @@ class MatchOutcome:
     candidates: tuple[MatcherCandidate, ...]
     logsumexp_partition: float = 0.0
     error_detail: str = ""
+    abort_receipt_id: str = ""
+    abort_view_epoch: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -100,6 +102,8 @@ class MatchOutcome:
             "logsumexp_partition": round(self.logsumexp_partition, 6),
             "candidates": [c.to_dict() for c in self.candidates],
             "error_detail": self.error_detail,
+            "abort_receipt_id": self.abort_receipt_id,
+            "abort_view_epoch": self.abort_view_epoch,
         }
 
 

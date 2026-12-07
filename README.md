@@ -45,7 +45,9 @@ docker compose up --build
 - `POST /api/v1/biobank/ingest`：冻存盒增量仲裁
 - `POST /api/v1/biobank/commit`：乐观锁提交新世代
 - `POST /api/v1/biobank/search`：BSL 隔离混合选位检索
-- `POST /api/v1/biobank/revert`：失温撤位回滚
+- `POST /api/v1/biobank/revert`：失温撤位回滚（回执含撤位清单、复用的生效旧世代号、`view_epoch` 与对账报告；支持 `idempotency_key` 丢失重试，重试原样返回原回执且不重复记账；回退到已撤位世代返回 409 `TARGET_GENERATION_REVERTED`）
+- `POST /api/v1/biobank/reconcile`：按 `receipt_id` 将撤位清单/生效世代与当前选位索引结果对账
+- `GET /api/v1/biobank/abort-receipts`：持久化撤位回执与活动隔离规则清单（`GET /abort-receipts/{receipt_id}` 取原回执）
 - `GET /api/v1/biobank/ledger`：哈希链账本与守恒核验
 - `GET /api/v1/biobank/tombstones`：当前失温墓碑与维护窗冲突
 - `GET /api/v1/biobank/cache-stats`：跨模块缓存失效统计

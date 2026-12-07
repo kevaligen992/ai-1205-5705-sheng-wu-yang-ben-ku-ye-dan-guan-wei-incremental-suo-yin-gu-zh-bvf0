@@ -53,6 +53,45 @@ CREATE TABLE IF NOT EXISTS cryo_ledger_entries (
     recorded_at_utc TEXT NOT NULL,
     details_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS cryo_abort_receipts (
+    receipt_id TEXT PRIMARY KEY,
+    idempotency_key TEXT UNIQUE NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    accepted INTEGER NOT NULL,
+    status_code TEXT NOT NULL,
+    from_generation_id INTEGER NOT NULL,
+    effective_generation_id INTEGER NOT NULL,
+    view_epoch INTEGER NOT NULL DEFAULT 1,
+    removal_box_ids_json TEXT NOT NULL,
+    isolation_dewars_json TEXT NOT NULL,
+    isolation_racks_json TEXT NOT NULL,
+    ledger_entry_id TEXT NOT NULL DEFAULT '',
+    order_json TEXT NOT NULL,
+    operator_id TEXT NOT NULL DEFAULT '',
+    abort_ts_utc TEXT NOT NULL DEFAULT '',
+    created_at_utc TEXT NOT NULL,
+    replay_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS cryo_isolation_rules (
+    rule_id TEXT PRIMARY KEY,
+    source_receipt_id TEXT NOT NULL,
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    excursion_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    view_epoch INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_cryo_isolation_active
+    ON cryo_isolation_rules(active, target_kind);
+CREATE INDEX IF NOT EXISTS idx_cryo_abort_receipt_gen
+    ON cryo_abort_receipts(effective_generation_id);
+CREATE INDEX IF NOT EXISTS idx_cryo_abort_receipt_from
+    ON cryo_abort_receipts(from_generation_id);
 """
 
 

@@ -79,6 +79,7 @@ class CryoGenerationCommitter:
         event_type: str,
         from_gen: int,
         config_params: dict[str, Any] | None = None,
+        extra_isolations: tuple[Any, ...] = (),
     ) -> PropagationReceipt:
         indexing_cfg = (config_params or {}).get("indexing", {})
         bm25_k1 = indexing_cfg.get("bm25_k1")
@@ -98,6 +99,7 @@ class CryoGenerationCommitter:
                 excursions=snapshot.excursions,
                 windows=snapshot.windows,
                 eval_timestamp_utc=snapshot.committed_at_utc,
+                extra_isolations=extra_isolations,
             )
             tomb_inv = self._tombstones.invalidation_count()
             masked_boxes = len(mask.masked_boxes)
@@ -309,6 +311,7 @@ class CryoGenerationCommitter:
         reason: str,
         operator_id: str,
         extra_excursions: tuple[ThermalExcursionEvent, ...] = (),
+        extra_isolations: tuple[Any, ...] = (),
     ) -> CommitResult:
         """Atomically revert active generation pointer with optimistic check and propagate."""
         if target_generation_id < 1:
@@ -404,6 +407,7 @@ class CryoGenerationCommitter:
             event_type="ROLLBACK",
             from_gen=expected_active_generation,
             config_params=None,
+            extra_isolations=extra_isolations,
         )
         return CommitResult(
             accepted=True,

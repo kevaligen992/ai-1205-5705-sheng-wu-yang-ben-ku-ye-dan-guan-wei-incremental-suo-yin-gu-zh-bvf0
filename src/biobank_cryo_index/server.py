@@ -17,10 +17,13 @@ ROUTE_INDEX = [
     {"method": "GET", "path": "/api/v1/biobank/ledger", "description": "List ledger entries and hash-chain audit"},
     {"method": "GET", "path": "/api/v1/biobank/tombstones", "description": "Active dewar/rack tombstone mask"},
     {"method": "GET", "path": "/api/v1/biobank/cache-stats", "description": "Generation-bound cache invalidation stats"},
+    {"method": "GET", "path": "/api/v1/biobank/abort-receipts", "description": "Persisted thermal-abort receipts and durable isolation rules"},
+    {"method": "GET", "path": "/api/v1/biobank/abort-receipts/{receipt_id}", "description": "Fetch one original abort receipt by receipt id or idempotency key"},
     {"method": "POST", "path": "/api/v1/biobank/ingest", "description": "Arbitrate rack delta stream"},
     {"method": "POST", "path": "/api/v1/biobank/commit", "description": "Optimistic-lock commit new generation"},
     {"method": "POST", "path": "/api/v1/biobank/search", "description": "Hybrid BSL-isolated aliquot slot retrieval"},
-    {"method": "POST", "path": "/api/v1/biobank/revert", "description": "Thermal-excursion abort rollback"},
+    {"method": "POST", "path": "/api/v1/biobank/revert", "description": "Thermal-excursion abort rollback (idempotent retry via idempotency_key)"},
+    {"method": "POST", "path": "/api/v1/biobank/reconcile", "description": "Reconcile an abort receipt removal list/effective generation with search results"},
     {"method": "POST", "path": "/api/v1/biobank/demo", "description": "Run baseline demo scenario"},
     {"method": "POST", "path": "/api/v1/biobank/degraded", "description": "Run degraded thermal-abort scenario"},
 ]
@@ -111,6 +114,45 @@ def make_handler(pipeline: BiobankCryoPipeline) -> type[BaseHTTPRequestHandler]:
                         "matcher_invalidations": pipeline.matcher.invalidation_count(),
                     },
                 )
+            elif path == "/api/v1/biobank/abort-receipts":
+                receipts = pipeline.list_abort_receipts()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "receipts": [
+                            {
+                                "receipt_id": r["receipt_id"],
+                                "idempotency_key": r["idempotency_key"],
+                                "accepted": r["accepted"],
+                                "status_code": r["status_code"],
+                                "from_generation_id": r["from_generation_id"],
+                                "effective_generation_id": r["effective_generation_id"],
+                                "view_epoch": r["view_epoch"],
+                                "removal_box_ids": r["removal_box_ids"],
+                                "isolation_dewars": r["isolation_dewars"],
+                                "isolation_racks": r["isolation_racks"],
+                                "ledger_entry_id": r["ledger_entry_id"],
+                                "replay_count": r["replay_count"],
+                                "abort_ts_utc": r["abort_ts_utc"],
+                            }
+                            for r in receipts
+                        ],
+                        "active_isolation_rules": [
+                            rule.to_dict()
+                            for rule in pipeline.reverter.active_isolation_rules()
+                        ],
+                    },
+                )
+            elif path.startswith("/api/v1/biobank/abort-receipts/"):
+                receipt_id = path.rsplit("/", 1)[-1]
+                record = pipeline.get_abort_receipt(receipt_id)
+                if record is None:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"error": f"Unknown abort receipt: {receipt_id}"},
+                    )
+                else:
+                    self._send_json(HTTPStatus.OK, record["order"])
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
 
@@ -169,6 +211,12 @@ def make_handler(pipeline: BiobankCryoPipeline) -> type[BaseHTTPRequestHandler]:
                         body.get("expected_active_generation", pipeline.committer.get_active_generation_id())
                     )
                     target = body.get("target_generation_id")
+                    idem_key = (
+                        body.get("idempotency_key")
+                        or body.get("request_id")
+                        or body.get("idempotency")
+                        or None
+                    )
                     order = pipeline.rollback_on_excursion(
                         expected_active_generation=expected,
                         target_generation_id=int(target) if target is not None else None,
@@ -176,9 +224,25 @@ def make_handler(pipeline: BiobankCryoPipeline) -> type[BaseHTTPRequestHandler]:
                         reason=str(body.get("reason", "api_thermal_abort")),
                         operator_id=str(body.get("operator_id", "api_safety_operator")),
                         abort_ts_utc=str(body.get("abort_ts_utc", "2026-12-05T12:05:00Z")),
+                        idempotency_key=str(idem_key) if idem_key else None,
                     )
                     code = HTTPStatus.OK if order.accepted else HTTPStatus.CONFLICT
                     self._send_json(code, order.to_dict())
+                elif path == "/api/v1/biobank/reconcile":
+                    receipt_id = body.get("receipt_id") or body.get("order_id")
+                    order_payload = body.get("order")
+                    try:
+                        report = pipeline.reconcile_abort_receipt(
+                            receipt_id=str(receipt_id) if receipt_id else None,
+                            order=order_payload if isinstance(order_payload, dict) else None,
+                        )
+                    except KeyError as exc:
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {"error": f"Unknown abort receipt: {exc.args[0] if exc.args else receipt_id}"},
+                        )
+                        return
+                    self._send_json(HTTPStatus.OK, report)
                 elif path == "/api/v1/biobank/demo":
                     self._send_json(HTTPStatus.OK, pipeline.run_demo())
                 elif path == "/api/v1/biobank/degraded":

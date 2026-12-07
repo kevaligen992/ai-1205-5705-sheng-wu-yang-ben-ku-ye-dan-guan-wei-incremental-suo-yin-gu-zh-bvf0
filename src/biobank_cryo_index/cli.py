@@ -37,6 +37,13 @@ def build_parser() -> argparse.ArgumentParser:
     revert_p.add_argument("--target-gen", type=int)
     revert_p.add_argument("--excursions", help="Optional JSON file with excursion events")
     revert_p.add_argument("--reason", default="manual_thermal_abort")
+    revert_p.add_argument(
+        "--idempotency-key",
+        default=None,
+        help="Client retry key; repeating the same key returns the original receipt",
+    )
+
+    sub.add_parser("abort-receipts", help="List persisted thermal-abort receipts and isolation rules")
 
     serve_p = sub.add_parser("serve", help="Start HTTP API server")
     serve_p.add_argument("--host", default="0.0.0.0")
@@ -75,6 +82,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             "generations": pipeline.committer.list_snapshots(),
             "ledger_audit": pipeline.ledger.verify_audit_chain().to_dict(),
         }
+    elif args.command == "abort-receipts":
+        out = {
+            "receipts": pipeline.list_abort_receipts(),
+            "active_isolation_rules": [
+                rule.to_dict() for rule in pipeline.reverter.active_isolation_rules()
+            ],
+            "active_generation_id": pipeline.committer.get_active_generation_id(),
+            "tombstone_mask": (
+                pipeline.tombstones.current_mask().to_dict()
+                if pipeline.tombstones.current_mask()
+                else None
+            ),
+        }
     elif args.command == "ingest":
         raw = load_json(args.deltas)
         events = raw if isinstance(raw, list) else raw.get("baseline_deltas", raw.get("deltas", []))
@@ -102,6 +122,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_generation_id=args.target_gen,
             raw_excursions=exc_list,
             reason=args.reason,
+            idempotency_key=args.idempotency_key,
         )
         out = order.to_dict()
         print(json.dumps(out, indent=2, ensure_ascii=False))

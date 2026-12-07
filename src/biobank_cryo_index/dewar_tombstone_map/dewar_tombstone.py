@@ -15,6 +15,7 @@ from biobank_cryo_index.cryo_rack_ingest.contracts import (
 
 from .contracts import (
     DewarMaintenanceWindow,
+    IsolationRule,
     ThermalExcursionEvent,
     TombstoneMask,
     WindowOverlapConflict,
@@ -84,12 +85,19 @@ def compile_tombstone_mask(
     generation_id: int,
     config_hash: str,
     zone_breach_overrides: dict[str, float] | None = None,
+    durable_isolations: Iterable[IsolationRule] = (),
 ) -> TombstoneMask:
-    """Compile cascading dewar/rack/box tombstone mask for a specific generation."""
+    """Compile cascading dewar/rack/box tombstone mask for a specific generation.
+
+    Durable abort isolation rules are merged on top of generation-bound excursions and
+    windows so that a faulted dewar stays isolated across restarts and across newer
+    generations published for healthy dewars.
+    """
     eval_epoch = parse_utc_epoch(eval_timestamp_utc)
     excursion_list = list(excursions)
     window_list = list(windows)
     state_list = list(rack_states)
+    isolation_list = list(durable_isolations)
 
     masked_dewars: set[str] = set()
     masked_racks: set[str] = set()
@@ -116,6 +124,19 @@ def compile_tombstone_mask(
                     f"{exc.excursion_id}: {exc.measured_temp_c:.1f}C >= {effective_threshold:.1f}C ({exc.zone})"
                 )
 
+    # Durable thermal-abort isolation: the system decides the cascade granularity at the
+    # effective view, but the isolation decision itself never auto-expires on rollback,
+    # restart, or a healthy-dewar new release.
+    for rule in isolation_list:
+        detail = f"ABORT_RECEIPT:{rule.source_receipt_id}:{rule.reason or rule.target_kind}"
+        if rule.target_kind == "DEWAR":
+            masked_dewars.add(rule.target_id)
+        elif rule.target_kind == "RACK":
+            masked_racks.add(rule.target_id)
+        else:
+            masked_boxes.add(rule.target_id)
+        reasons.setdefault(rule.target_id, detail)
+
     windows_by_target, overlaps = detect_half_open_overlaps(window_list)
     active = active_windows_at(windows_by_target, eval_epoch)
     active_ids: list[str] = []
@@ -141,6 +162,15 @@ def compile_tombstone_mask(
             parent_key = st.dewar_id if st.dewar_id in masked_dewars else st.rack_id
             reasons.setdefault(st.box_id, f"CASCADE({parent_key})")
 
+    # Latest durable abort view labels the mask so a reused generation number can still
+    # be reconciled to the exact abort receipt/view that produced the selection result.
+    latest_rule = max(
+        isolation_list,
+        key=lambda r: (r.view_epoch, r.created_at_utc, r.rule_id),
+        default=None,
+    )
+    active_rule_ids = tuple(sorted(r.rule_id for r in isolation_list))
+
     return TombstoneMask(
         generation_id=generation_id,
         config_hash=config_hash,
@@ -151,6 +181,9 @@ def compile_tombstone_mask(
         active_window_ids=tuple(active_ids),
         overlap_conflicts=overlaps,
         excursion_reasons=dict(sorted(reasons.items())),
+        abort_receipt_id=latest_rule.source_receipt_id if latest_rule is not None else "",
+        abort_view_epoch=latest_rule.view_epoch if latest_rule is not None else 0,
+        active_isolation_rule_ids=active_rule_ids,
     )
 
 
@@ -179,10 +212,12 @@ class GenerationTombstoneCache:
         generation_id: int,
         config_hash: str,
         zone_breach_overrides: dict[str, float] | None = None,
+        durable_isolations: Iterable[IsolationRule] = (),
     ) -> TombstoneMask:
         exc_list = list(excursions)
         win_list = list(windows)
         st_list = list(rack_states)
+        iso_list = list(durable_isolations)
         digest_src = {
             "generation_id": generation_id,
             "config_hash": config_hash,
@@ -190,6 +225,9 @@ class GenerationTombstoneCache:
             "excursions": [e.excursion_id for e in exc_list],
             "windows": [(w.window_id, w.version_id) for w in win_list],
             "boxes": sorted(s.box_id for s in st_list),
+            "isolation_rules": sorted(
+                (r.rule_id, r.target_kind, r.target_id, r.view_epoch) for r in iso_list
+            ),
         }
         new_digest = hashlib.sha256(
             json.dumps(digest_src, sort_keys=True).encode("utf-8")
@@ -207,5 +245,6 @@ class GenerationTombstoneCache:
             generation_id=generation_id,
             config_hash=config_hash,
             zone_breach_overrides=zone_breach_overrides,
+            durable_isolations=iso_list,
         )
         return self._mask

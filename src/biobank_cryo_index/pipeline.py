@@ -28,6 +28,7 @@ from biobank_cryo_index.dewar_tombstone_map.contracts import (
 )
 from biobank_cryo_index.dewar_tombstone_map.service import DewarTombstoneService
 from biobank_cryo_index.thermal_abort_reverter.contracts import RollbackOrder, RollbackRequest
+from biobank_cryo_index.thermal_abort_reverter.receipt_store import AbortReceiptStore
 from biobank_cryo_index.thermal_abort_reverter.service import ThermalAbortReverterService
 
 
@@ -70,12 +71,19 @@ class BiobankCryoPipeline:
         }
         idx_cfg = self.config.get("indexing", {})
 
+        # Durable abort receipts + isolation rules share the WAL database so lost-receipt
+        # retries and post-restart isolation survive process interruption.
+        self.abort_store = AbortReceiptStore(self.db_path)
+
         self.ingest = CryoRackIngestService(zone_specs=zone_specs or None)
         self.dual_index = BiosafetyDualIndexService(
             bm25_k1=float(idx_cfg.get("bm25_k1", 1.4)),
             bm25_b=float(idx_cfg.get("bm25_b", 0.72)),
         )
-        self.tombstones = DewarTombstoneService(zone_breach_overrides=breach_overrides or None)
+        self.tombstones = DewarTombstoneService(
+            zone_breach_overrides=breach_overrides or None,
+            isolation_provider=self.abort_store.active_isolation_rules,
+        )
         self.matcher = AliquotSlotMatcherService(
             dual_index=self.dual_index,
             tombstone_service=self.tombstones,
@@ -95,7 +103,66 @@ class BiobankCryoPipeline:
             matcher=self.matcher,
             ledger=self.ledger,
         )
-        self.reverter = ThermalAbortReverterService(self.committer)
+        self.reverter = ThermalAbortReverterService(
+            self.committer,
+            receipt_store=self.abort_store,
+            tombstones=self.tombstones,
+            search_runner=self.search_slots,
+        )
+
+        # Service-interruption recovery: rebuild the in-memory generation segment and
+        # recompile the mask with durable abort isolations before serving traffic.
+        self.recover_active_view()
+
+    def recover_active_view(self, eval_timestamp_utc: str | None = None) -> dict[str, Any]:
+        """Rebuild dual index + tombstone mask for the persisted active generation.
+
+        Durable abort isolation rules are replayed through the tombstone provider, so a
+        faulted dewar remains excluded from selection after a process restart even though
+        the in-memory indexes were empty.
+        """
+        active_gen = self.committer.get_active_generation_id()
+        if active_gen <= 0:
+            return {"recovered": False, "active_generation_id": 0}
+        snapshot = self.committer.get_snapshot(active_gen)
+        if snapshot is None:
+            return {
+                "recovered": False,
+                "active_generation_id": active_gen,
+                "error": "ACTIVE_SNAPSHOT_MISSING",
+            }
+        idx_cfg = self.config.get("indexing", {})
+        self.dual_index.on_generation_updated(
+            generation_id=active_gen,
+            config_hash=snapshot.config_hash,
+            states=snapshot.rack_states,
+            bm25_k1=float(idx_cfg.get("bm25_k1", 1.4)),
+            bm25_b=float(idx_cfg.get("bm25_b", 0.72)),
+        )
+        eval_ts = (
+            eval_timestamp_utc
+            or self.abort_store.latest_abort_ts()
+            or snapshot.committed_at_utc
+        )
+        mask = self.tombstones.on_generation_updated(
+            generation_id=active_gen,
+            config_hash=snapshot.config_hash,
+            rack_states=snapshot.rack_states,
+            excursions=snapshot.excursions,
+            windows=snapshot.windows,
+            eval_timestamp_utc=eval_ts,
+        )
+        self.matcher.on_generation_updated(active_gen, snapshot.config_hash)
+        return {
+            "recovered": True,
+            "active_generation_id": active_gen,
+            "config_hash": snapshot.config_hash,
+            "masked_boxes": sorted(mask.masked_boxes),
+            "masked_dewars": sorted(mask.masked_dewars),
+            "abort_receipt_id": mask.abort_receipt_id,
+            "abort_view_epoch": mask.abort_view_epoch,
+            "active_isolation_rule_ids": list(mask.active_isolation_rule_ids),
+        }
 
     def ingest_deltas(
         self,
@@ -172,6 +239,8 @@ class BiobankCryoPipeline:
         reason: str = "thermal_excursion_abort",
         operator_id: str = "cryo_safety_daemon",
         abort_ts_utc: str = "2026-12-05T12:05:00Z",
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> RollbackOrder:
         excursions = tuple(ThermalExcursionEvent.from_dict(e) for e in raw_excursions)
         return self.reverter.revert_on_abort(
@@ -182,8 +251,32 @@ class BiobankCryoPipeline:
                 reason=reason,
                 operator_id=operator_id,
                 abort_ts_utc=abort_ts_utc,
+                idempotency_key=idempotency_key,
+                request_id=request_id,
             )
         )
+
+    def list_abort_receipts(self) -> list[dict[str, Any]]:
+        """List persisted thermal-abort receipts and their replay counters."""
+        return self.abort_store.list_receipts()
+
+    def get_abort_receipt(self, receipt_id: str) -> dict[str, Any] | None:
+        """Fetch one original abort receipt by receipt id or idempotency key."""
+        return self.reverter.get_receipt(receipt_id)
+
+    def reconcile_abort_receipt(
+        self,
+        receipt_id: str | None = None,
+        order: RollbackOrder | dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile a stored receipt (or supplied order) against the live selection index."""
+        if order is None:
+            if not receipt_id:
+                raise ValueError("Either receipt_id or order must be provided")
+            report = self.reverter.reconcile_order(receipt_id)
+        else:
+            report = self.reverter.reconcile_order(order)
+        return report.to_dict()
 
     def _load_sample_bundle(self) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         deltas = load_json(self.sample_dir / "cryo_rack_deltas.json")

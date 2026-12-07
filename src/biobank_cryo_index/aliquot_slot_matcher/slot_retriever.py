@@ -246,7 +246,24 @@ class GenerationBoundSlotMatcher:
         if active_gen != self._active_generation_id or active_cfg != self._active_config_hash:
             self.on_generation_updated(active_gen, active_cfg)
 
-        cache_key = (active_gen, active_cfg, query.cache_signature())
+        # The tombstone/abort view can change under a reused generation number (rollback
+        # keeps the old id); bind the cache to the exact mask view so the two selection
+        # results of one generation number can never bleed into each other.
+        current_mask = self._tombstones.current_mask() if self._tombstones is not None else None
+        abort_receipt_id = current_mask.abort_receipt_id if current_mask is not None else ""
+        abort_view_epoch = current_mask.abort_view_epoch if current_mask is not None else 0
+        mask_fingerprint = (
+            f"{abort_view_epoch}|{abort_receipt_id}|"
+            f"{len(current_mask.masked_boxes) if current_mask is not None else 0}|"
+            f"{','.join(sorted(current_mask.masked_boxes)) if current_mask is not None else ''}"
+        )
+
+        cache_key = (
+            active_gen,
+            active_cfg,
+            query.cache_signature(),
+            mask_fingerprint,
+        )
         if cache_key in self._cache:
             cached = self._cache[cache_key]
             return MatchOutcome(
@@ -258,6 +275,8 @@ class GenerationBoundSlotMatcher:
                 masked_filtered_count=cached.masked_filtered_count,
                 candidates=cached.candidates,
                 logsumexp_partition=cached.logsumexp_partition,
+                abort_receipt_id=cached.abort_receipt_id,
+                abort_view_epoch=cached.abort_view_epoch,
             )
 
         dual_spec = DualQuerySpec(
@@ -304,6 +323,8 @@ class GenerationBoundSlotMatcher:
                 masked_filtered_count=masked_count,
                 candidates=(),
                 logsumexp_partition=0.0,
+                abort_receipt_id=abort_receipt_id,
+                abort_view_epoch=abort_view_epoch,
             )
             self._cache[cache_key] = empty_outcome
             return empty_outcome
@@ -376,6 +397,8 @@ class GenerationBoundSlotMatcher:
             masked_filtered_count=masked_count,
             candidates=tuple(candidates),
             logsumexp_partition=lse_val,
+            abort_receipt_id=abort_receipt_id,
+            abort_view_epoch=abort_view_epoch,
         )
         self._cache[cache_key] = outcome
         return outcome

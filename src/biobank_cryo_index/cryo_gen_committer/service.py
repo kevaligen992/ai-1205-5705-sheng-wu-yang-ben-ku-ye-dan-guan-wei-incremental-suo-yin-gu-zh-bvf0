@@ -39,6 +39,26 @@ class CryoGenCommitterService:
     def commit_generation(self, request: CommitRequest) -> CommitResult:
         return self._committer.commit(request)
 
+    @property
+    def db_path(self) -> Path:
+        """SQLite database path backing this committer."""
+        return self._committer.db_path
+
+    @property
+    def tombstones(self) -> DewarTombstoneService | None:
+        """Downstream tombstone service wired into this committer (may be None)."""
+        return self._committer._tombstones
+
+    @property
+    def matcher(self) -> AliquotSlotMatcherService | None:
+        """Downstream slot matcher wired into this committer (may be None)."""
+        return self._committer._matcher
+
+    @property
+    def ledger(self) -> BiobankIndexLedgerService | None:
+        """Downstream hash-chained ledger wired into this committer (may be None)."""
+        return self._committer._ledger
+
     def get_active_generation_id(self) -> int:
         return self._committer.current_active_generation()
 
@@ -56,6 +76,7 @@ class CryoGenCommitterService:
         reason: str,
         operator_id: str,
         extra_excursions: tuple[ThermalExcursionEvent, ...] = (),
+        extra_isolations: tuple[Any, ...] = (),
     ) -> CommitResult:
         return self._committer.restore_generation_pointer(
             expected_active_generation=expected_active_generation,
@@ -64,4 +85,5 @@ class CryoGenCommitterService:
             reason=reason,
             operator_id=operator_id,
             extra_excursions=extra_excursions,
+            extra_isolations=extra_isolations,
         )
